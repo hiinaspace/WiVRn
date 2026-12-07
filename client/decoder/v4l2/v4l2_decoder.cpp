@@ -36,6 +36,8 @@ constexpr auto output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 constexpr auto capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 constexpr unsigned int output_buffer_count = 8;
 constexpr unsigned int capture_buffer_count = 12;
+// Headroom above iris's MIN_BUFFERS_FOR_CAPTURE for frames the render path holds.
+constexpr unsigned int capture_hold_slack = 4;
 constexpr uint64_t drm_format_mod_linear = 0;
 
 int xioctl(int fd, unsigned long request, void * arg)
@@ -307,16 +309,10 @@ void decoder::setup_device(wivrn::fd_base device_fd)
 	ioctl_or_throw(fd.get_fd(), VIDIOC_SUBSCRIBE_EVENT, &sub, "VIDIOC_SUBSCRIBE_EVENT(SOURCE_CHANGE)");
 	setup_output_queue();
 
-	// H265 needs an initial header-parsing phase with only the coded OUTPUT queue active.
-	// setting up and streaming he placeholder queue can prevent iris from completing
-	// sequence initialization
-	if (codec_type != wivrn::video_codec::h265)
-	{
-		setup_capture_queue();
-		v4l2_buf_type capture = capture_type;
-		ioctl_or_throw(fd.get_fd(), VIDIOC_STREAMON, &capture, "VIDIOC_STREAMON(CAPTURE)");
-		capture_streaming = true;
-	}
+	// Stream only the coded OUTPUT queue until iris has parsed the sequence and
+	// raised SOURCE_CHANGE, then set up CAPTURE (handle_events). If a placeholder
+	// CAPTURE queue already fits the parsed stream, iris raises no SOURCE_CHANGE
+	// and never decodes into it, holding every OUTPUT buffer instead.
 
 	v4l2_buf_type output = output_type;
 	ioctl_or_throw(fd.get_fd(), VIDIOC_STREAMON, &output, "VIDIOC_STREAMON(OUTPUT)");
@@ -634,7 +630,12 @@ void decoder::setup_capture_queue()
 
 	setup_ycbcr_sampler();
 
-	v4l2_requestbuffers req{.count = capture_buffer_count, .type = capture_type, .memory = V4L2_MEMORY_MMAP};
+	unsigned int want = capture_buffer_count;
+	v4l2_control min_ctrl{.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE};
+	if (xioctl(fd.get_fd(), VIDIOC_G_CTRL, &min_ctrl) == 0 and min_ctrl.value > 0)
+		want = std::max(want, unsigned(min_ctrl.value) + capture_hold_slack);
+
+	v4l2_requestbuffers req{.count = want, .type = capture_type, .memory = V4L2_MEMORY_MMAP};
 	ioctl_or_throw(fd.get_fd(), VIDIOC_REQBUFS, &req, "VIDIOC_REQBUFS(CAPTURE)");
 	if (!req.count)
 		throw std::runtime_error("iris decoder allocated no CAPTURE buffers");
